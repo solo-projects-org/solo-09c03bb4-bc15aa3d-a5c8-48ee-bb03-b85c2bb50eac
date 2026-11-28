@@ -10,13 +10,20 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import __version__, db
+from . import __version__, db, evidence
 from .api import router
 from .errors import ApiError, api_error_handler
 
 
+def _backfill_continuity_evidence() -> None:
+    """旧库升级：为已有日报补齐接续证据（幂等；不覆盖已维护的证据）。"""
+    with db.write_transaction() as conn:
+        evidence.backfill(conn)
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     db.init_db(db_path)
+    _backfill_continuity_evidence()
 
     app = FastAPI(
         title="河段防汛日报 API",
@@ -53,6 +60,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "daily_report": "GET /api/sections/demo-reach/days/2026-07-15/daily-report",
                 "one_hour": "GET /api/sections/demo-reach/days/2026-07-15/hours/8",
                 "flat_daily_report": "GET /api/daily-report?section=demo-reach&day=2026-07-15",
+                "continuity_check": (
+                    "GET /api/sections/demo-reach/continuity"
+                    "?danger_number=X-8&start=2026-07-15T22:00Z&end=2026-07-16T04:00Z"
+                ),
             },
         }
 

@@ -8,6 +8,26 @@ from typing import Any
 
 MISSING: tuple[str, ...] = ("__missing__",)
 
+# 接续核查的区间上限：31 天（744 个整点），防止误传超长区间拖垮读路径。
+MAX_CONTINUITY_HOURS = 24 * 31
+
+# 接续核查中“未确认/待补证”的原因文案。状态码保持英文，文案给值班员看。
+REASON_TEXT: dict[str, str] = {
+    "no_daily_report": "无日报",
+    "no_evidence": "证据缺失",
+    "missing": "缺报",
+    "conflict": "冲突",
+    "missing_and_conflict": "缺报且冲突",
+    "not_listed": "正常结果未列该号",
+}
+
+VERDICT_TEXT: dict[str, str] = {
+    "continuous": "连续",
+    "interrupted": "曾中断",
+    "pending": "待补证",
+    "endpoints_unconfirmed": "端点未确认",
+}
+
 
 def level_key(level: Any) -> str:
     """等级归一：2 与 "2" 视为同一等级；None/空串视为未填等级。"""

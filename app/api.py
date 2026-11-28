@@ -19,15 +19,19 @@ from fastapi import APIRouter, Body, Query
 from . import service
 from .errors import PayloadError
 from .normalization import (
+    DANGER_NUMBER_KEYS,
     DAY_KEYS,
     SECTION_KEYS,
     TEAM_KEYS,
     extract_version,
     normalize_day,
+    normalize_danger_number,
     normalize_obligation,
     normalize_report,
     parse_hour,
+    parse_utc_hour,
     pick_identifier,
+    pick_start_end,
 )
 
 router = APIRouter()
@@ -255,3 +259,104 @@ for _p in ("/api/report", "/api/reports", "/report", "/reports"):
 @router.get("/api/hour", tags=["河段日报"])
 def flat_hour(section: str, day: str, hour: str):
     return service.get_hour_report(section, normalize_day(day), parse_hour(hour))
+
+
+# ================================================================ 接续核查
+
+def _resolve_continuity_inputs(
+    section: str | None,
+    danger_number: str | None,
+    start: str | None,
+    end: str | None,
+    payload: Any,
+) -> tuple[str, str, Any, Any]:
+    sec = section or pick_identifier(payload, SECTION_KEYS)
+    number = danger_number or pick_identifier(payload, DANGER_NUMBER_KEYS)
+    if not sec:
+        raise PayloadError("缺少河段标识 section")
+    if not number:
+        raise PayloadError("缺少险情号 danger_number")
+    raw_start, raw_end = pick_start_end(start, end, payload)
+    return str(sec).strip(), normalize_danger_number(number), raw_start, raw_end
+
+
+def _continuity_response(
+    section: str | None,
+    danger_number: str | None,
+    start: str | None,
+    end: str | None,
+    payload: Any,
+) -> dict[str, Any]:
+    sec, number, raw_start, raw_end = _resolve_continuity_inputs(
+        section, danger_number, start, end, payload
+    )
+    if raw_start is None or raw_end is None:
+        raise PayloadError(
+            "缺少核查起止 UTC 整点：请给 start/end（如 2026-07-15T22:00Z）"
+        )
+    return service.check_continuity(
+        sec, number, parse_utc_hour(raw_start), parse_utc_hour(raw_end)
+    )
+
+
+_CONTINUITY_GET_PATHS = [
+    "/api/sections/{section}/continuity",
+    "/api/river-sections/{section}/continuity",
+    "/api/continuity",
+    "/continuity",
+]
+
+
+@router.get(_CONTINUITY_GET_PATHS[0], tags=["接续核查"])
+def get_continuity(
+    section: str | None = None,
+    danger_number: str | None = Query(default=None, description="险情号"),
+    number: str | None = Query(default=None, include_in_schema=False),
+    start: str | None = Query(default=None, description="开始 UTC 整点，如 2026-07-15T22:00Z"),
+    end: str | None = Query(default=None, description="结束 UTC 整点，如 2026-07-16T04:00Z"),
+    start_hour: str | None = Query(default=None, include_in_schema=False),
+    end_hour: str | None = Query(default=None, include_in_schema=False),
+):
+    return _continuity_response(
+        section,
+        danger_number or number,
+        start or start_hour,
+        end or end_hour,
+        None,
+    )
+
+
+for _p in _CONTINUITY_GET_PATHS[1:]:
+    _add_alias(_p, get_continuity, ["GET"])
+
+
+# 请求体风格：GET/POST 均可，便于跨日核查时把长参数放进 body。
+@router.post(_CONTINUITY_GET_PATHS[0], tags=["接续核查"])
+def post_continuity(
+    section: str | None = None,
+    danger_number: str | None = Query(default=None),
+    number: str | None = Query(default=None, include_in_schema=False),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    payload: Any = Body(default=None),
+):
+    return _continuity_response(
+        section, danger_number or number, start, end, payload
+    )
+
+
+for _p in _CONTINUITY_GET_PATHS[1:]:
+    _add_alias(_p, post_continuity, ["POST"])
+
+
+@router.get("/api/continuity/check", tags=["接续核查"])
+def flat_continuity(
+    section: str | None = Query(default=None),
+    danger_number: str | None = Query(default=None),
+    number: str | None = Query(default=None, include_in_schema=False),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+):
+    return _continuity_response(
+        section, danger_number or number, start, end, None
+    )

@@ -56,6 +56,22 @@ CREATE TABLE IF NOT EXISTS hourly_result (
 
 CREATE INDEX IF NOT EXISTS idx_report_latest
     ON report_versions (section, day, team, version DESC);
+
+-- 接续证据：每个 河段+UTC日+小时 一行，是在“写单 + 重算”同一事务内
+-- 从已提交的小时结果整理的只读快照（正常小时记下所列险情号，异常小时只记原因）。
+-- 接续核查只读这张表，不重扫报单，也不受后续更正影响。
+CREATE TABLE IF NOT EXISTS continuity_evidence (
+    section          TEXT NOT NULL,
+    day              TEXT NOT NULL,            -- UTC 日 YYYY-MM-DD
+    hour             INTEGER NOT NULL,
+    status           TEXT NOT NULL,            -- ok | missing | conflict | missing_and_conflict
+    danger_numbers   TEXT NOT NULL,            -- JSON 数组；仅 ok 小时非空
+    missing_teams    TEXT NOT NULL,            -- JSON 数组
+    conflict_numbers TEXT NOT NULL,            -- JSON 数组
+    obligation_version INTEGER NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (section, day, hour)
+) WITHOUT ROWID;
 """
 
 
@@ -149,5 +165,23 @@ def read_connection() -> Iterator[sqlite3.Connection]:
     conn = connect()
     try:
         yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def read_transaction() -> Iterator[sqlite3.Connection]:
+    """只读事务：BEGIN ... 多条 SELECT 看到同一个已提交状态，结束 COMMIT。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
     finally:
         conn.close()

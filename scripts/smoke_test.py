@@ -210,11 +210,68 @@ def main() -> int:
           h8b["status"] == "ok" and h8b["danger_count"] == 1,
           json.dumps(h8b, ensure_ascii=False))
 
-    # 6) 扁平 query 路径 -----------------------------------------------
+    # 6) 接续核查：跨日连续 / 端点未确认 / 更正后中断 ---------------
+    cday1, cday2 = "2026-07-16", "2026-07-17"
+    cb1 = f"/api/sections/{section}/days/{cday1}"
+    cb2 = f"/api/sections/{section}/days/{cday2}"
+    cli.put(cb1 + "/obligation", {"version": 1, "default_teams": ["team-1"]})
+    cli.put(cb2 + "/obligation", {"version": 1, "default_teams": ["team-1"]})
+    cli.put(cb1 + "/reports/team-1", {
+        "version": 1, "empty_hours": "all",
+        "hours": {"22": [{"number": "X-C", "level": 2}],
+                  "23": [{"number": "X-C", "level": 2}]},
+    })
+    cli.put(cb2 + "/reports/team-1", {
+        "version": 1, "empty_hours": "all",
+        "hours": {"0": [{"number": "X-C", "level": 2}],
+                  "1": [{"number": "X-C", "level": 2}]},
+    })
+    q = f"danger_number=X-C&start={cday1}T22:00Z&end={cday2}T01:00Z"
+    status, cont = cli.get(f"/api/sections/{section}/continuity?{q}")
+    check("跨日核查 => continuous / 4 小时",
+          status == 200 and cont.get("verdict") == "continuous"
+          and cont.get("hours_checked") == 4,
+          json.dumps(cont, ensure_ascii=False)[:400])
+
+    status, cont2 = cli.get(
+        f"/api/sections/{section}/continuity"
+        f"?danger_number=X-C&start={cday1}T22:00Z&end=2026-07-18T02:00Z"
+    )
+    unconfirmed = (cont2 or {}).get("unconfirmed_endpoints") or []
+    check("终点无日报 => endpoints_unconfirmed 指向 end / no_daily_report",
+          status == 200 and cont2.get("verdict") == "endpoints_unconfirmed"
+          and unconfirmed and unconfirmed[0]["endpoint"] == "end"
+          and unconfirmed[0]["reason"] == "no_daily_report",
+          json.dumps(cont2, ensure_ascii=False)[:400])
+
+    status, upd2 = cli.put(cb2 + "/reports/team-1", {
+        "version": 2, "empty_hours": "all",
+        "hours": {"0": [{"number": "X-D", "level": 2}],
+                  "1": [{"number": "X-C", "level": 2}]},
+    })
+    check("更正：险情数不变、0 时 X-C->X-D 只重算 [0]",
+          status == 200 and upd2.get("recomputed_hours") == [0],
+          str((upd2 or {}).get("recomputed_hours")))
+
+    status, cont3 = cli.get(f"/api/sections/{section}/continuity?{q}")
+    intr = (cont3 or {}).get("interruption") or {}
+    check("更正后查 X-C => interrupted，最早证据小时 = 17 日 0 时",
+          status == 200 and cont3.get("verdict") == "interrupted"
+          and intr.get("at") == f"{cday2}T00:00Z",
+          json.dumps(cont3, ensure_ascii=False)[:400])
+
+    # 7) 扁平 query 路径 -----------------------------------------------
     status, flat = cli.call(
         "GET", f"/api/daily-report?section={section}&day={DAY}"
     )
     check("扁平 GET /api/daily-report 可用", status == 200 and len(flat["hours"]) == 24)
+
+    status, flat_c = cli.get(
+        f"/api/continuity/check?section={section}&number=X-C"
+        f"&start={cday1}T22:00Z&end={cday2}T01:00Z"
+    )
+    check("扁平 GET /api/continuity/check 可用",
+          status == 200 and flat_c.get("verdict") == "interrupted")
 
     print()
     if failures:

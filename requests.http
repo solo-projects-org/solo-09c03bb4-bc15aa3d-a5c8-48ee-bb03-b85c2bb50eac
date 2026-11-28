@@ -173,3 +173,90 @@ Content-Type: application/json
 
 ###
 GET {{host}}/api/daily-report?section=清河三段&day=2026-07-15
+
+### ======================================================================
+### 接续核查（交班核实同一险情号是否连续）
+### 输入：河段 + 险情号 + 两个 UTC 整点；两端都必须有正常（ok）小时结果列出该号。
+### 规则：区间内任一正常小时未列该号 => 曾中断（给出最早证据小时，优先于待补证）；
+###       否则有缺报/冲突/无日报 => 待补证（给出最早小时及原因）；
+###       全部正常且列出 => 连续。
+### ======================================================================
+
+@csec = continuity-demo-001
+
+### 12. 跨日构造：15 日 22、23 时与 16 日 0、1 时都报 X-C（应报表逐日提交）
+PUT {{host}}/api/sections/{{csec}}/days/2026-07-15/obligation
+Content-Type: application/json
+
+{ "version": 1, "default_teams": ["team-1"] }
+
+###
+PUT {{host}}/api/sections/{{csec}}/days/2026-07-15/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all",
+  "hours": {
+    "22": [{"number": "X-C", "level": 2}],
+    "23": [{"number": "X-C", "level": 2}]
+  }
+}
+
+###
+PUT {{host}}/api/sections/{{csec}}/days/2026-07-16/obligation
+Content-Type: application/json
+
+{ "version": 1, "default_teams": ["team-1"] }
+
+###
+PUT {{host}}/api/sections/{{csec}}/days/2026-07-16/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 1,
+  "empty_hours": "all",
+  "hours": {
+    "0": [{"number": "X-C", "level": 2}],
+    "1": [{"number": "X-C", "level": 2}]
+  }
+}
+
+### 13. 跨日核查：22:00Z(15 日) -> 01:00Z(16 日) => continuous（连续）
+GET {{host}}/api/sections/{{csec}}/continuity?danger_number=X-C&start=2026-07-15T22:00Z&end=2026-07-16T01:00Z
+
+### 14. 端点未确认：16 日 2 时没有日报 => endpoints_unconfirmed，指出 end 与原因 no_daily_report
+GET {{host}}/api/sections/{{csec}}/continuity?danger_number=X-C&start=2026-07-15T22:00Z&end=2026-07-16T02:00Z
+
+### 15. 更正：险情数不变、只把 16 日 0 时的号 X-C 换成 X-D（v2）
+PUT {{host}}/api/sections/{{csec}}/days/2026-07-16/reports/team-1
+Content-Type: application/json
+
+{
+  "version": 2,
+  "empty_hours": "all",
+  "hours": {
+    "0": [{"number": "X-D", "level": 2}],
+    "1": [{"number": "X-C", "level": 2}]
+  }
+}
+
+### 15.1 更正后查 X-C：0 时正常却未列 X-C => interrupted，最早证据小时 16 日 0 时
+GET {{host}}/api/sections/{{csec}}/continuity?danger_number=X-C&start=2026-07-15T22:00Z&end=2026-07-16T01:00Z
+
+### 15.2 同一区间查 X-D：仅 0 时出现，端点是 22 时/1 时均未列 => endpoints_unconfirmed
+GET {{host}}/api/sections/{{csec}}/continuity?danger_number=X-D&start=2026-07-15T22:00Z&end=2026-07-16T01:00Z
+
+### 16. POST 请求体风格（便于脚本传跨日区间；中文别名亦可）
+POST {{host}}/api/continuity
+Content-Type: application/json
+
+{
+  "section": "{{csec}}",
+  "险情号": "X-C",
+  "start": "2026-07-15T22:00Z",
+  "end": "2026-07-16T01:00Z"
+}
+
+### 17. 扁平 query 风格（/api/continuity/check，number 亦可）
+GET {{host}}/api/continuity/check?section={{csec}}&number=X-C&start=2026-07-15T22:00Z&end=2026-07-16T01:00Z

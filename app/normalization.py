@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from .errors import PayloadError
@@ -50,6 +50,20 @@ _HOUR_KEYS = ("hour", "h", "at", "clock", "time", "小时", "时点")
 
 _SPLIT_RE = re.compile(r"[,，、;；/]+")
 _HOUR_PREFIX_RE = re.compile(r"^\s*0*(\d{1,2})")
+
+# 接续核查的输入别名
+DANGER_NUMBER_KEYS = _NUMBER_KEYS
+START_KEYS = ("from", "start", "start_hour", "from_hour", "begin", "开始", "起始", "起")
+END_KEYS = ("to", "end", "end_hour", "to_hour", "finish", "结束", "终止", "止")
+
+# 2026-07-15T22:00:00Z / 2026-07-15 22时 / 2026-7-15T8:00+08:00
+_UTC_HOUR_RE = re.compile(
+    r"^(?P<date>\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"
+    r"(?:[T\s]+(?P<hour>\d{1,2})(?:时)?"
+    r"(?::(?P<minute>\d{1,2})(?::(?P<second>\d{1,2})(?:\.\d+)?)?)?)?"
+    r"\s*(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
+)
+_TZ_RE = re.compile(r"^(?P<sign>[+-])(?P<hh>\d{2}):?(?P<mm>\d{2})$")
 
 
 # ---------------------------------------------------------------- basics
@@ -157,6 +171,96 @@ def extract_version(payload: Any, query_version: int | None = None) -> int | Non
         if v is not None:
             return parse_version(v)
     return None
+
+
+# ---------------------------------------------------------------- continuity
+
+def format_utc_hour(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00Z")
+
+
+def parse_utc_hour(value: Any) -> datetime:
+    """把“UTC 整点”解析为带时区的 datetime，并归一到 UTC。
+
+    接受 `2026-07-15T22`、`2026-07-15T22:00Z`、`2026-07-15 22:00`、
+    `2026-07-15T22时`、`2026-7-15T8:00+08:00` 等写法；
+    带偏移量的时间会先换算成 UTC。分钟/秒必须为 0，否则 422。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise PayloadError("缺少 UTC 整点（如 2026-07-15T22:00Z）")
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+        if dt.minute or dt.second or dt.microsecond:
+            raise PayloadError(f"时间 {value!r} 不是整点（分/秒必须为 0）")
+        return dt
+
+    s = str(value).strip()
+    if s.lower() in ("today", "utc-today", "now"):
+        now = datetime.now(timezone.utc)
+        return now.replace(minute=0, second=0, microsecond=0)
+
+    m = _UTC_HOUR_RE.match(s)
+    if not m:
+        raise PayloadError(
+            f"无法解析 UTC 整点 {value!r}，应形如 2026-07-15T22:00Z"
+        )
+    try:
+        y, mo, d = (int(x) for x in re.split(r"[-/.]", m.group("date")))
+        d = date(y, mo, d)
+    except ValueError as exc:
+        raise PayloadError(f"无效的 UTC 日期 {value!r}") from exc
+
+    hh = int(m.group("hour") or 0)
+    mm = int(m.group("minute") or 0)
+    ss = int(m.group("second") or 0)
+    if mm or ss:
+        raise PayloadError(f"时间 {value!r} 不是整点（分/秒必须为 0）")
+    if not 0 <= hh <= 23:
+        raise PayloadError(f"小时越界：{hh}，只允许 0-23（UTC）")
+
+    dt = datetime(d.year, d.month, d.day, hh, tzinfo=timezone.utc)
+    tz = m.group("tz")
+    if tz and tz.upper() != "Z":
+        tm = _TZ_RE.match(tz)
+        assert tm is not None
+        offset = timedelta(
+            hours=int(tm.group("hh")), minutes=int(tm.group("mm"))
+        )
+        if tm.group("sign") == "-":
+            offset = -offset
+        # 例如 2026-07-15T08:00+08:00 == 2026-07-15T00:00Z
+        dt = dt.replace(tzinfo=timezone(offset)).astimezone(timezone.utc)
+    return dt
+
+
+def normalize_danger_number(value: Any) -> str:
+    if value is None:
+        raise PayloadError("缺少险情号")
+    if isinstance(value, (dict, list)):
+        raise PayloadError(f"险情号必须是标量，收到 {value!r}")
+    number = str(value).strip()
+    if not number:
+        raise PayloadError("险情号不能为空")
+    return number
+
+
+def pick_start_end(
+    start: Any, end: Any, payload: Any
+) -> tuple[Any, Any]:
+    """从 query 参数或请求体里取起止整点（query 优先）。"""
+    s = start
+    e = end
+    for d in _candidate_dicts(payload):
+        if s is None:
+            s = _first_key(d, START_KEYS)
+        if e is None:
+            e = _first_key(d, END_KEYS)
+        if s is not None and e is not None:
+            break
+    return s, e
 
 
 # ---------------------------------------------------------------- teams

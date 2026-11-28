@@ -6,8 +6,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from . import core, db
-from .errors import NotFound, VersionConflict
+from . import continuity, core, db, evidence
+from .errors import NotFound, PayloadError, VersionConflict
 
 
 def utc_now_iso() -> str:
@@ -109,6 +109,16 @@ def recompute_hours(
                 section, day, h, obligation_version, result["status"],
                 result["danger_count"], _dumps(result), now,
             ),
+        )
+        # 接续证据与小时结果在同一事务内更新；内容没变的小时不动。
+        evidence.sync_row(
+            conn,
+            section,
+            day,
+            h,
+            evidence.payload_from_result(result),
+            obligation_version,
+            now,
         )
 
 
@@ -345,3 +355,78 @@ def get_hour_report(section: str, day: str, hour: int) -> dict[str, Any]:
         if row is None:
             raise NotFound(f"{section} {day} {hour}时 的结果尚未生成")
         return _loads(row["result_json"])
+
+
+# ------------------------------------------------------------------ continuity check
+
+def _day_version_map(
+    conn: sqlite3.Connection, section: str, days: list[str]
+) -> dict[str, int]:
+    if not days:
+        return {}
+    placeholders = ",".join("?" for _ in days)
+    rows = conn.execute(
+        f"""SELECT day, MAX(version) AS version
+              FROM obligation_versions
+             WHERE section = ? AND day IN ({placeholders})
+             GROUP BY day""",
+        [section, *days],
+    ).fetchall()
+    return {r["day"]: r["version"] for r in rows}
+
+
+def _load_evidence(
+    conn: sqlite3.Connection, section: str, days: list[str]
+) -> dict[tuple[str, int], dict[str, Any]]:
+    if not days:
+        return {}
+    placeholders = ",".join("?" for _ in days)
+    rows = conn.execute(
+        f"""SELECT day, hour, status, danger_numbers, missing_teams,
+                   conflict_numbers, obligation_version
+              FROM continuity_evidence
+             WHERE section = ? AND day IN ({placeholders})""",
+        [section, *days],
+    ).fetchall()
+    return {
+        (r["day"], r["hour"]): {
+            "status": r["status"],
+            "danger_numbers": json.loads(r["danger_numbers"]),
+            "missing_teams": json.loads(r["missing_teams"]),
+            "conflict_numbers": json.loads(r["conflict_numbers"]),
+            "obligation_version": r["obligation_version"],
+        }
+        for r in rows
+    }
+
+
+def check_continuity(
+    section: str,
+    danger_number: str,
+    start: datetime,
+    end: datetime,
+) -> dict[str, Any]:
+    """核查某险情号在两个 UTC 整点之间是否连续存在。
+
+    只读预先整理的接续证据（不重扫报单），所有查询在同一个只读事务里完成，
+    保证一次核查看到同一已提交状态。
+    """
+    if end < start:
+        raise PayloadError(
+            f"结束整点 {continuity.format_hour(end)} 早于开始整点 "
+            f"{continuity.format_hour(start)}"
+        )
+    span_hours = int((end - start).total_seconds() // 3600) + 1
+    if span_hours > core.MAX_CONTINUITY_HOURS:
+        raise PayloadError(
+            f"核查区间过长：{span_hours} 小时，最多 {core.MAX_CONTINUITY_HOURS} 小时"
+        )
+
+    days = sorted({at.date().isoformat() for at in continuity.iter_hours(start, end)})
+    with db.read_transaction() as conn:
+        rows = _load_evidence(conn, section, days)
+        versions = _day_version_map(conn, section, days)
+
+    return continuity.build_continuity_result(
+        section, danger_number, start, end, rows, versions
+    )
